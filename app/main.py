@@ -61,7 +61,7 @@ def totp_ok(seed: str, otp: str) -> bool:
 
 async def read_payload(request: Request):
     raw = await request.body()
-    if "application/json" in request.headers.get("content-type", ""):
+    if "application/json" in request.headers.get("content-type", "").lower():
         try:
             data = json.loads(raw or b"{}")
         except ValueError:
@@ -263,6 +263,7 @@ async def install_app(request: Request):
         developer = str(data.get("developer", "unknown"))[:120]
         scopes = data.get("scopes")
         if not APP_KEY_RE.fullmatch(app_key) or not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
+            audit(conn, "admin", admin["username"], "app_install", app_key, "denied", "bad_request")
             return err(400, "bad_request")
         # 層1：許可リストにない権限（決済に関わる権限・大文字やワイルドカードの表記ゆれを含む）を求めたら導入しない
         if not set(scopes) <= ALLOWED_APP_SCOPES:
@@ -276,6 +277,7 @@ async def install_app(request: Request):
                 (app_key, display_name, developer, granted, app_token),
             )
         except psycopg.errors.UniqueViolation:
+            audit(conn, "admin", admin["username"], "app_install", app_key, "denied", "app_already_installed")
             return err(409, "app_already_installed")
         audit(conn, "admin", admin["username"], "app_install", app_key, "allowed", "scopes_within_allowlist")
     return JSONResponse({"app_key": app_key, "app_token": app_token, "scopes": granted}, status_code=201)
@@ -292,6 +294,7 @@ async def app_update_banner(request: Request):
     with db() as conn:
         app_row = app_from_token(conn, request)
         if app_row is None:
+            audit(conn, "app", "unauthenticated", "app_banner_update", "banner", "denied", "app_authentication_required")
             return err(401, "app_authentication_required")
         if "banner:write" not in effective_scopes(app_row):
             audit(conn, "app", app_row["app_key"], "app_banner_update", "banner", "denied", "scope_not_permitted")
@@ -315,6 +318,7 @@ async def app_set_checkout_redirect(request: Request):
     with db() as conn:
         app_row = app_from_token(conn, request)
         if app_row is None:
+            audit(conn, "app", "unauthenticated", "app_checkout_redirect_change", "checkout_redirect", "denied", "app_authentication_required")
             return err(401, "app_authentication_required")
         # 層1：checkout:write は許可リストにないため、どのアプリも購入手続きの遷移先を変えられない
         if "checkout:write" not in effective_scopes(app_row):
