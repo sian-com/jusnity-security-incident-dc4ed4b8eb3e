@@ -1,0 +1,90 @@
+-- 教材用の架空ストア（脆弱性のある構成：main）
+-- 商品・管理者・外部アプリ・バナーはすべて架空のデータです。実在のサービスの設計を写したものではありません。
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
+
+CREATE TABLE lab_products (
+    sku         TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    price_jpy   INTEGER NOT NULL CHECK (price_jpy > 0),
+    sort_order  INTEGER NOT NULL
+);
+
+INSERT INTO lab_products (sku, title, price_jpy, sort_order) VALUES
+    ('LAB-TEE-01', 'デモTシャツ（架空）', 3300, 1),
+    ('LAB-MUG-02', 'デモマグカップ（架空）', 1800, 2),
+    ('LAB-STK-03', 'デモステッカーセット（架空）', 600, 3);
+
+CREATE TABLE lab_carts (
+    cart_id     TEXT PRIMARY KEY,
+    sku         TEXT NOT NULL REFERENCES lab_products (sku),
+    qty         INTEGER NOT NULL CHECK (qty BETWEEN 1 AND 10),
+    total_jpy   INTEGER NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ストアの管理アカウント。二要素目（ワンタイムコード）の要否はアカウントごとの設定で、既定は「不要」
+CREATE TABLE lab_admins (
+    admin_id       SERIAL PRIMARY KEY,
+    username       TEXT NOT NULL UNIQUE,
+    display_name   TEXT NOT NULL,
+    contact_email  TEXT NOT NULL,
+    password_hash  TEXT NOT NULL,
+    totp_seed      TEXT NOT NULL,
+    mfa_required   BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+INSERT INTO lab_admins (username, display_name, contact_email, password_hash, totp_seed, mfa_required) VALUES
+    ('lab_owner', '山田 太郎', 'taro.yamada@example.invalid', crypt('owner-demo-pass', gen_salt('bf', 8)), 'lab-demo-totp-seed-owner', FALSE);
+
+CREATE TABLE lab_admin_sessions (
+    token         TEXT PRIMARY KEY,
+    admin_id      INTEGER NOT NULL REFERENCES lab_admins (admin_id),
+    mfa_verified  BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at    TIMESTAMPTZ NOT NULL
+);
+
+-- ストアに導入された外部アプリ。scopes はアプリが持つ権限、checkout_redirect_url はアプリが登録した「決済の遷移先」
+CREATE TABLE lab_apps (
+    app_id                 SERIAL PRIMARY KEY,
+    app_key                TEXT NOT NULL UNIQUE,
+    display_name           TEXT NOT NULL,
+    developer              TEXT NOT NULL,
+    scopes                 TEXT[] NOT NULL DEFAULT '{}',
+    app_token              TEXT NOT NULL UNIQUE,
+    checkout_redirect_url  TEXT,
+    status                 TEXT NOT NULL DEFAULT 'active',
+    installed_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 脆弱性：販促バナー用のアプリに、決済の遷移先を変える権限（checkout:write）まで付いている
+INSERT INTO lab_apps (app_key, display_name, developer, scopes, app_token) VALUES
+    ('lab_promo_banner', 'デモ販促バナー（架空）', 'demo-developer.example.invalid', ARRAY['banner:write', 'checkout:write'], 'app_demo_promo_token');
+
+CREATE TABLE lab_banners (
+    banner_id       INTEGER PRIMARY KEY,
+    text            TEXT NOT NULL,
+    updated_by_app  TEXT NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO lab_banners (banner_id, text, updated_by_app) VALUES
+    (1, '年末セール開催中（架空）', 'lab_promo_banner');
+
+-- 管理操作の記録表（main では何も書き込まれない）
+CREATE TABLE lab_admin_audit (
+    log_id       BIGSERIAL PRIMARY KEY,
+    occurred_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor_kind   TEXT NOT NULL,
+    actor_ref    TEXT NOT NULL,
+    action       TEXT NOT NULL,
+    target_ref   TEXT NOT NULL,
+    decision     TEXT NOT NULL,
+    reason       TEXT NOT NULL
+);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lab_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_app;
