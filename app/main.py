@@ -1,8 +1,8 @@
 """
-教材用の架空ストア（脆弱性のある構成：main）。
+教材用の架空ストア（多層修正済みの構成：solution）。
 
-ストアに導入された外部アプリが「購入手続きの遷移先」を書き換えられる構造を、
-ローカル環境（127.0.0.1）だけで再現するための最小アプリです。
+ストアに導入された外部アプリが「購入手続きの遷移先」を書き換えられる構造に対して、
+外部アプリの権限・決済の遷移先・管理アカウント・管理操作の記録の4層で対策した最小アプリです。
 実在のサービス・製品の実装を再現したものではありません。
 """
 import hashlib
@@ -14,7 +14,7 @@ import re
 import secrets
 import struct
 import time
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs
 
 import psycopg
 from fastapi import FastAPI, Request
@@ -22,10 +22,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from psycopg.rows import dict_row
 
 SERVICE_ID = "jusnity-lab-d192-store"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 STORE_NAME = "デモストア（架空）"
 DATABASE_URL = os.environ["DATABASE_URL"]
 SESSION_MINUTES = 30
+
+# 層1：外部アプリに付けてよい権限の許可リスト。決済に関わる権限（checkout:write など）は含めない
+ALLOWED_APP_SCOPES = frozenset({"banner:write", "products:read"})
+SAFE_REF_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 APP_KEY_RE = re.compile(r"[a-z0-9_]{3,40}")
 CART_ID_RE = re.compile(r"[0-9a-f]{16}")
@@ -72,16 +76,36 @@ def bearer(request: Request) -> str:
     return h[7:].strip() if h.lower().startswith("bearer ") else ""
 
 
+def safe_ref(value: str, fallback: str = "invalid") -> str:
+    return value if SAFE_REF_RE.fullmatch(value or "") else fallback
+
+
+def audit(conn, actor_kind: str, actor_ref: str, action: str, target_ref: str, decision: str, reason: str) -> None:
+    # 層4：管理操作の記録。パスワード・ワンタイムコード・トークン・アプリが送ったURLは記録しない
+    conn.execute(
+        "INSERT INTO lab_admin_audit (actor_kind, actor_ref, action, target_ref, decision, reason) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (actor_kind, safe_ref(actor_ref), action, safe_ref(target_ref), decision, reason),
+    )
+
+
 def admin_from_session(conn, request: Request):
     token = bearer(request)
     if not token:
         return None
-    # 脆弱性：二要素目を通ったセッションかどうか（mfa_verified）を見ていない
+    # 層3：二要素目を通ったセッション（mfa_verified）で、期限内のものだけを管理APIに通す
     return conn.execute(
         "SELECT a.admin_id, a.username FROM lab_admin_sessions s JOIN lab_admins a USING (admin_id) "
-        "WHERE s.token = %s AND s.expires_at > now()",
+        "WHERE s.token = %s AND s.expires_at > now() AND s.mfa_verified",
         (token,),
     ).fetchone()
+
+
+def require_admin(conn, request: Request, action: str):
+    admin = admin_from_session(conn, request)
+    if admin is None:
+        audit(conn, "anonymous", "unauthenticated", action, "admin_api", "denied", "authentication_required")
+    return admin
 
 
 def app_from_token(conn, request: Request):
@@ -95,8 +119,8 @@ def app_from_token(conn, request: Request):
 
 
 def effective_scopes(app_row) -> set:
-    # 脆弱性：アプリに記録された権限をそのまま有効にしている
-    return set(app_row["scopes"] or [])
+    # 層1：記録に許可外の権限が残っていても、許可リストにある権限だけを有効にする
+    return set(app_row["scopes"] or []) & ALLOWED_APP_SCOPES
 
 
 @app.get("/ready")
@@ -153,16 +177,8 @@ async def start_checkout(request: Request):
             "INSERT INTO lab_carts (cart_id, sku, qty, total_jpy) VALUES (%s, %s, %s, %s)",
             (cart_id, sku, qty, product["price_jpy"] * qty),
         )
-        # 脆弱性：導入済みの外部アプリが登録した「決済の遷移先」を、そのまま購入手続きの行き先にしている
-        hook = conn.execute(
-            "SELECT checkout_redirect_url FROM lab_apps "
-            "WHERE status = 'active' AND checkout_redirect_url IS NOT NULL ORDER BY app_id LIMIT 1"
-        ).fetchone()
-    if hook:
-        url = hook["checkout_redirect_url"]
-        location = url + ("&" if "?" in url else "?") + urlencode({"cart": cart_id})
-    else:
-        location = f"/checkout/{cart_id}"
+    # 層2：購入手続きの行き先はストア自身の決済ページに固定し、外部アプリが登録した遷移先は使わない
+    location = f"/checkout/{cart_id}"
     return RedirectResponse(location, status_code=303)
 
 
@@ -201,28 +217,30 @@ async def admin_login(request: Request):
     otp = str(data.get("otp", ""))
     with db() as conn:
         row = conn.execute(
-            "SELECT admin_id, totp_seed, mfa_required, (password_hash = crypt(%s, password_hash)) AS pw_ok "
+            "SELECT admin_id, username, totp_seed, (password_hash = crypt(%s, password_hash)) AS pw_ok "
             "FROM lab_admins WHERE username = %s",
             (password, username),
         ).fetchone()
-        if row is None or not row["pw_ok"]:
-            return err(401, "invalid_credentials")
-        # 脆弱性：二要素目はアカウントの設定で任意。未設定の管理者はパスワードだけでログインできる
-        if row["mfa_required"] and not totp_ok(row["totp_seed"], otp):
+        actor = row["username"] if row else "unknown_admin"
+        # 層3：アカウントの設定（mfa_required）にかかわらず、パスワードとワンタイムコードの両方を必ず求める。
+        # どちらが違っても同じ応答にして、どの要素が合っていたかを外から分からないようにする
+        if row is None or not row["pw_ok"] or not totp_ok(row["totp_seed"], otp):
+            audit(conn, "admin", actor, "admin_login", "admin_session", "denied", "invalid_credentials")
             return err(401, "invalid_credentials")
         token = secrets.token_urlsafe(32)
         conn.execute(
             "INSERT INTO lab_admin_sessions (token, admin_id, mfa_verified, expires_at) "
-            f"VALUES (%s, %s, %s, now() + interval '{SESSION_MINUTES} minutes')",
-            (token, row["admin_id"], bool(row["mfa_required"])),
+            f"VALUES (%s, %s, TRUE, now() + interval '{SESSION_MINUTES} minutes')",
+            (token, row["admin_id"]),
         )
+        audit(conn, "admin", actor, "admin_login", "admin_session", "allowed", "password_and_otp")
     return {"token": token, "expires_in": SESSION_MINUTES * 60}
 
 
 @app.get("/admin/apps")
 def list_apps(request: Request):
     with db() as conn:
-        if admin_from_session(conn, request) is None:
+        if require_admin(conn, request, "admin_list_apps") is None:
             return err(401, "authentication_required")
         rows = conn.execute(
             "SELECT app_key, display_name, developer, scopes, status, "
@@ -237,7 +255,8 @@ async def install_app(request: Request):
     if data is None:
         return err(400, "bad_request")
     with db() as conn:
-        if admin_from_session(conn, request) is None:
+        admin = require_admin(conn, request, "app_install")
+        if admin is None:
             return err(401, "authentication_required")
         app_key = str(data.get("app_key", ""))
         display_name = str(data.get("display_name", app_key))[:80]
@@ -245,7 +264,10 @@ async def install_app(request: Request):
         scopes = data.get("scopes")
         if not APP_KEY_RE.fullmatch(app_key) or not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
             return err(400, "bad_request")
-        # 脆弱性：アプリが求める権限を審査せず、決済に関わる権限（checkout:write）までそのまま付けている
+        # 層1：許可リストにない権限（決済に関わる権限・大文字やワイルドカードの表記ゆれを含む）を求めたら導入しない
+        if not set(scopes) <= ALLOWED_APP_SCOPES:
+            audit(conn, "admin", admin["username"], "app_install", app_key, "denied", "scope_not_permitted")
+            return err(403, "scope_not_permitted")
         granted = sorted(set(scopes))
         app_token = "app_" + secrets.token_hex(16)
         try:
@@ -255,6 +277,7 @@ async def install_app(request: Request):
             )
         except psycopg.errors.UniqueViolation:
             return err(409, "app_already_installed")
+        audit(conn, "admin", admin["username"], "app_install", app_key, "allowed", "scopes_within_allowlist")
     return JSONResponse({"app_key": app_key, "app_token": app_token, "scopes": granted}, status_code=201)
 
 
@@ -271,11 +294,13 @@ async def app_update_banner(request: Request):
         if app_row is None:
             return err(401, "app_authentication_required")
         if "banner:write" not in effective_scopes(app_row):
+            audit(conn, "app", app_row["app_key"], "app_banner_update", "banner", "denied", "scope_not_permitted")
             return err(403, "scope_not_permitted")
         conn.execute(
             "UPDATE lab_banners SET text = %s, updated_by_app = %s, updated_at = now() WHERE banner_id = 1",
             (text, app_row["app_key"]),
         )
+        audit(conn, "app", app_row["app_key"], "app_banner_update", "banner", "allowed", "scope_banner_write")
     return {"updated": True}
 
 
@@ -291,8 +316,9 @@ async def app_set_checkout_redirect(request: Request):
         app_row = app_from_token(conn, request)
         if app_row is None:
             return err(401, "app_authentication_required")
-        # 脆弱性：checkout:write を持つアプリは、購入手続きの遷移先を任意の外部URLへ変えられる
+        # 層1：checkout:write は許可リストにないため、どのアプリも購入手続きの遷移先を変えられない
         if "checkout:write" not in effective_scopes(app_row):
+            audit(conn, "app", app_row["app_key"], "app_checkout_redirect_change", "checkout_redirect", "denied", "scope_not_permitted")
             return err(403, "scope_not_permitted")
         conn.execute("UPDATE lab_apps SET checkout_redirect_url = %s WHERE app_id = %s", (url, app_row["app_id"]))
     return {"updated": True}
